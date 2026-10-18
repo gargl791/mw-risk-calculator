@@ -388,7 +388,7 @@ public class RiskCalculator extends Study {
     @Override
     protected void calculateValues(DataContext ctx) {
         initializeFiguresIfNeeded();
-        if (lockedToMarket) {
+        if (lockedToMarket && armedStopLossPrice == null) {
             entryPrice = getLatestPrice(ctx);
         }
         // Don't reassert resize-point locations from field state while the user has one actively
@@ -406,7 +406,8 @@ public class RiskCalculator extends Study {
     public void onBarUpdate(DataContext ctx) {
         if (ctx.isLoadingData()) return;
         if (lockedToMarket) {
-            entryPrice = getLatestPrice(ctx);
+            // Frozen while a bracket is live: nothing tied to entryPrice may trail the market mid-trade.
+            if (armedStopLossPrice == null) entryPrice = getLatestPrice(ctx);
             if (!dragInProgress) refreshFigures();
         }
     }
@@ -996,6 +997,9 @@ public class RiskCalculator extends Study {
                 return;
             }
 
+            // A drag/phantom-click flag left over from manual measuring must not outlive into the trade.
+            dragInProgress = false;
+            justFinishedResize = false;
             armedStopLossPrice = sl;
             // Freeze the entry line at the SAME moment the SL locks (not later on the fill callback),
             // so it can never keep trailing the market between submit and fill. Replaced by the real
@@ -1435,6 +1439,13 @@ public class RiskCalculator extends Study {
         armedEntryPrice = null;
         expectedTradeInstrument = null;
         bracketQuantity = 0;
+        dragInProgress = false;
+        justFinishedResize = false;
+        showEntryGhost = false;
+        showSLGhost = false;
+        if (lockedToMarket) {
+            try { entryPrice = getLatestPrice(getDataContext()); } catch (Exception ignored) { }
+        }
         setStopPrice(null);
         setTargetPrice(null);
     }
