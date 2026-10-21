@@ -152,6 +152,10 @@ public class RiskCalculator extends Study {
      *  freezes the entry line and all RR preview lines to the real fill instead of letting them keep
      *  drifting with lockedToMarket while a trade is live. */
     private volatile Double armedEntryPrice;
+    /** Reconciliation is paused until this wall-clock time. Right after an entry is submitted/filled, the
+     *  platform's account position updates progressively (0 -> 2 -> 6 -> 16) while the bracket is being
+     *  placed; reconciling in that window saw 'flat + bracket held' and wiped the armed entry/SL state. */
+    private volatile long reconcileHoldUntilMs;
     /** Instrument resolveTradeInstrument() returned at entry-submission time, cached so the
      *  eventual fill can be checked against what we expected to be routed to. See
      *  handleEntryFilled() / verifyFillInstrument(). */
@@ -447,6 +451,7 @@ public class RiskCalculator extends Study {
      * - visibility is.
      */
     private void reconcileWithAccount(OrderContext ctx) {
+        if (System.currentTimeMillis() < reconcileHoldUntilMs) return;
         boolean weThinkWeHaveABracket = (stopOrder != null) || (targetOrder != null) || bracketQuantity != 0;
 
         // Check the position for the instrument we actually expect to be holding (falls back to
@@ -1000,6 +1005,7 @@ public class RiskCalculator extends Study {
             // A drag/phantom-click flag left over from manual measuring must not outlive into the trade.
             dragInProgress = false;
             justFinishedResize = false;
+            reconcileHoldUntilMs = System.currentTimeMillis() + 3_000;
             armedStopLossPrice = sl;
             // Freeze the entry line at the SAME moment the SL locks (not later on the fill callback),
             // so it can never keep trailing the market between submit and fill. Replaced by the real
@@ -1269,6 +1275,7 @@ public class RiskCalculator extends Study {
     private void handleEntryFilled(OrderContext ctx, Order order) {
         float filledQty = order.getFilledAsFloat();
         if (filledQty <= 0) return;
+        reconcileHoldUntilMs = System.currentTimeMillis() + 3_000;
 
         // Refine the frozen entry to the real average fill (updates on partial fills too). Ignore
         // invalid values so a bad read can't leave the entry line at 0 or NaN.
