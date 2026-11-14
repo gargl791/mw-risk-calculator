@@ -98,6 +98,8 @@ public class RiskCalculator extends Study {
     private static final String DISPLAY_MICRO_ENABLED = "displayMicroEnabled";
     private static final String DISPLAY_MICRO_INSTRUMENT = "displayMicroInstrument";
     private static final String FIXED_RISK_AMOUNT = "fixedRiskAmount";
+    private static final String MAX_ALLOWED_RISK = "maxAllowedRisk";
+    private static final int DEFAULT_MAX_ALLOWED_RISK = 760;
     private static final String COLOR_WARNING = "colorWarning";
 
     // Execution settings
@@ -208,6 +210,7 @@ public class RiskCalculator extends Study {
         final String execPanelPos;
         final Instrument crossInstrument;
         final int fixedRiskAmount;
+        final int maxAllowedRisk;
         final int maxContracts;
         final double tradeRR;
         final int slippageTicks;
@@ -253,6 +256,7 @@ public class RiskCalculator extends Study {
             }
             this.crossInstrument = xInstr;
             this.fixedRiskAmount = settings.getInteger(FIXED_RISK_AMOUNT, 1000);
+            this.maxAllowedRisk = settings.getInteger(MAX_ALLOWED_RISK, DEFAULT_MAX_ALLOWED_RISK);
             this.maxContracts = settings.getInteger(MAX_CONTRACTS, 4);
             this.tradeRR = settings.getDouble(TRADE_RR, 1.5);
             this.slippageTicks = settings.getInteger(SLIPPAGE_TICKS, 2);
@@ -302,6 +306,9 @@ public class RiskCalculator extends Study {
         riskGrp.addRow(new BooleanDescriptor(DISPLAY_MICRO_ENABLED, get("LBL_DISPLAY_MICRO_ENABLED"), false));
         riskGrp.addRow(new InstrumentDescriptor(DISPLAY_MICRO_INSTRUMENT, get("LBL_DISPLAY_MICRO_INSTRUMENT")));
         riskGrp.addRow(new IntegerDescriptor(FIXED_RISK_AMOUNT, get("LBL_FIXED_RISK_AMOUNT"), 1000, 1, 1000000, 1));
+        // Safety ceiling: any Fixed Risk Amount ABOVE this is refused outright (never clamped).
+        // Tight static range so a typo here can't defeat the guard. Literal label (no nls key needed).
+        riskGrp.addRow(new IntegerDescriptor(MAX_ALLOWED_RISK, "Max Allowed Risk ($)", DEFAULT_MAX_ALLOWED_RISK, 1, 1000, 1));
 
         var execGrp = tab.addGroup(get("LBL_EXECUTION"));
         execGrp.addRow(new BooleanDescriptor(ENABLE_EXEC_PANEL, get("LBL_ENABLE_EXEC_PANEL"), true));
@@ -349,7 +356,7 @@ public class RiskCalculator extends Study {
                 new ColorDescriptor(COLOR_PANEL_TEXT, get("LBL_COLOR_PANEL_TEXT"), Color.WHITE));
 
         createRD();
-        sd.addQuickSettings(FIXED_RISK_AMOUNT, MAX_CONTRACTS, TRADE_RR, SLIPPAGE_TICKS);
+        sd.addQuickSettings(FIXED_RISK_AMOUNT, MAX_ALLOWED_RISK, MAX_CONTRACTS, TRADE_RR, SLIPPAGE_TICKS);
     }
 
     @Override
@@ -934,6 +941,15 @@ public class RiskCalculator extends Study {
             notifyRedraw();
             return;
         }
+        int clickRisk = getSettings().getInteger(FIXED_RISK_AMOUNT, 1000);
+        int clickCeiling = getSettings().getInteger(MAX_ALLOWED_RISK, DEFAULT_MAX_ALLOWED_RISK);
+        if (clickRisk > clickCeiling) {
+            statusMessage = "BLOCKED: Risk $" + clickRisk + " exceeds max allowed $" + clickCeiling;
+            statusIsError = true;
+            orderInFlight.set(false);
+            notifyRedraw();
+            return;
+        }
         pendingAction = action;
         statusMessage = "Submitting " + (action == Enums.OrderAction.BUY ? "BUY" : "SELL") + "...";
         statusIsError = false;
@@ -993,6 +1009,12 @@ public class RiskCalculator extends Study {
             }
 
             int fixedRiskAmount = getSettings().getInteger(FIXED_RISK_AMOUNT, 1000);
+            int maxAllowedRisk = getSettings().getInteger(MAX_ALLOWED_RISK, DEFAULT_MAX_ALLOWED_RISK);
+            if (fixedRiskAmount > maxAllowedRisk) {
+                // Refuse (do not clamp): a typo'd risk must never silently turn into a different, still-unintended size.
+                fail("BLOCKED: Risk $" + fixedRiskAmount + " exceeds max allowed $" + maxAllowedRisk);
+                return;
+            }
             int maxContracts = getSettings().getInteger(MAX_CONTRACTS, 4);
             int slippageTicks = getSettings().getInteger(SLIPPAGE_TICKS, 2);
 
@@ -1328,7 +1350,8 @@ public class RiskCalculator extends Study {
         double riskPerContract = (stopDistance / moneyInstr.getPointSize()) * moneyInstr.getPointValue();
         double actualRisk = riskPerContract * filledQty;
 
-        int maxRiskSetting = getSettings().getInteger(FIXED_RISK_AMOUNT, 1000);
+        int maxRiskSetting = Math.min(getSettings().getInteger(FIXED_RISK_AMOUNT, 1000),
+                getSettings().getInteger(MAX_ALLOWED_RISK, DEFAULT_MAX_ALLOWED_RISK));
         boolean autoFlatten = getSettings().getBoolean(AUTO_FLATTEN, false);
 
         if (riskPerContract > 0 && actualRisk > maxRiskSetting + 0.0001) {
@@ -2066,6 +2089,9 @@ public class RiskCalculator extends Study {
                 lines.add("\u26A0 ROUTING CONFLICT");
             }
             lines.add("Risk $" + (int) fixedRisk + "  R:R " + Util.formatDouble(rr, 1));
+            if (fixedRisk > cachedSettings.maxAllowedRisk) {
+                lines.add("\u26A0 RISK > MAX $" + cachedSettings.maxAllowedRisk + " - BLOCKED");
+            }
             if (stopDistance > 0) {
                 double slPoints = moneyInstr != null && moneyInstr.getPointSize() > 0 ? stopDistance / moneyInstr.getPointSize() : 0;
                 lines.add("Qty " + qty + "  Actual $" + Util.formatDouble(actualRisk, 0));

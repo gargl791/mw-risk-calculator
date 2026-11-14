@@ -17,6 +17,9 @@ the R-multiple preview grid) is preserved unchanged; execution is layered on top
 - Fixed Risk Amount ($) — the one and only sizing basis, used for both the on-chart
   preview and every live order. (The original percent-of-equity sizing mode was removed
   deliberately — see "Design decisions" below.)
+- Max Allowed Risk ($) — safety ceiling (default 760, range 1–1000), also shown in the
+  toolbar. If Fixed Risk Amount is **greater than** this value, entry is refused (a value
+  equal to the ceiling is allowed). See "Design decisions" below.
 
 **Execution**
 - Maximum Contracts — hard cap, never exceeded regardless of the risk math
@@ -99,6 +102,17 @@ where real orders will go.
   per your own testing. **You must keep this setting in sync with the chart's Cross Trade
   toggle by hand** - there is no way to make that automatic given the SDK's limitations here.
   Leave it blank when not using Cross Trade.
+
+- **Max Allowed Risk ceiling (typo protection).** Fixed Risk Amount is typed freely in the
+  toolbar for speed when switching accounts, so a slip like 250 → 2504 would otherwise size
+  a real order. Max Allowed Risk is a separate toolbar/Settings field with a tight static
+  range (1–1000). Any Fixed Risk Amount above it is **refused, not clamped** — clamping would
+  silently turn a typo into a different, still-unintended size. The check runs at button click
+  (instant feedback) and again in `executeEntry` against live settings (authoritative). The
+  post-fill slippage check also compares against the ceiling, and the panel shows a
+  "RISK > MAX - BLOCKED" line while the risk is over it. Set it once to your own maximum
+  and leave it alone; if you need a ceiling above 1000, change the range in code and rebuild.
+  Broker/prop-firm position and daily-loss limits remain a recommended independent backstop.
 
 - **Removed percent-of-equity sizing.** The original study offered percent-of-balance or
   fixed-dollar sizing. For a tool that submits real orders, having two different sizing
