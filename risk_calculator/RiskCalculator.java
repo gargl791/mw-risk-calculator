@@ -356,7 +356,7 @@ public class RiskCalculator extends Study {
                 new ColorDescriptor(COLOR_PANEL_TEXT, get("LBL_COLOR_PANEL_TEXT"), Color.WHITE));
 
         createRD();
-        sd.addQuickSettings(FIXED_RISK_AMOUNT, MAX_ALLOWED_RISK, MAX_CONTRACTS, TRADE_RR, SLIPPAGE_TICKS);
+        sd.addQuickSettings(FIXED_RISK_AMOUNT, MAX_CONTRACTS, TRADE_RR, SLIPPAGE_TICKS, MAX_ALLOWED_RISK);
     }
 
     @Override
