@@ -307,8 +307,8 @@ public class RiskCalculator extends Study {
         riskGrp.addRow(new InstrumentDescriptor(DISPLAY_MICRO_INSTRUMENT, get("LBL_DISPLAY_MICRO_INSTRUMENT")));
         riskGrp.addRow(new IntegerDescriptor(FIXED_RISK_AMOUNT, get("LBL_FIXED_RISK_AMOUNT"), 1000, 1, 1000000, 1));
         // Safety ceiling: any Fixed Risk Amount ABOVE this is refused outright (never clamped).
-        // Tight static range so a typo here can't defeat the guard. Literal label (no nls key needed).
-        riskGrp.addRow(new IntegerDescriptor(MAX_ALLOWED_RISK, "Max Allowed Risk ($)", DEFAULT_MAX_ALLOWED_RISK, 1, 1000, 1));
+        // Upper bound matches Fixed Risk Amount (1,000,000) so the ceiling is effectively user-defined.
+        riskGrp.addRow(new IntegerDescriptor(MAX_ALLOWED_RISK, "Max Allowed Risk ($)", DEFAULT_MAX_ALLOWED_RISK, 1, 1000000, 1));
 
         var execGrp = tab.addGroup(get("LBL_EXECUTION"));
         execGrp.addRow(new BooleanDescriptor(ENABLE_EXEC_PANEL, get("LBL_ENABLE_EXEC_PANEL"), true));
