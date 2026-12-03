@@ -171,6 +171,35 @@ public class RiskCalculator extends Study {
     private volatile String statusMessage = "Flat";
     private volatile boolean statusIsError;
 
+    // ---- Live trade snapshot (what the info box shows once a trade is actually open) ----
+    /** Reference price the entry was sized/submitted against (ask for buys, bid for sells). The real
+     *  fill is compared to this to measure slippage. Cleared with the rest of the bracket state. */
+    private volatile double submitRefPrice;
+    /** Latest REAL state of the open trade, rebuilt every tick from the account position and the
+     *  orders actually resting at the broker (see refreshLiveTrade()). null while no trade is live,
+     *  in which case the info box falls back to the planning numbers. Immutable, so the UI thread
+     *  can read it safely while the order thread replaces it. */
+    private volatile LiveTrade liveTrade;
+    /** When a bracket/position mismatch was first seen. A warning is only shown once it has persisted
+     *  for MISMATCH_DEBOUNCE_MS, so the brief cancel/resubmit gap after a partial exit fill doesn't flash. */
+    private volatile long mismatchSinceMs;
+    private volatile String lastLiveWarnKey = "";
+    private static final long MISMATCH_DEBOUNCE_MS = 1500;
+    /** What the panel was sizing against the last time it was drawn - logged at submit so a
+     *  box-vs-order quantity difference can be traced to its source after a session. */
+    private volatile double lastPanelSizingPx;
+    private volatile int lastPanelQty;
+
+    /** One resting exit order (a stop, or one take-profit target). */
+    private record Leg(double price, int qty) {}
+
+    /** Immutable snapshot of the open trade as it really is: position, fill, slippage, real risk, and
+     *  the protective orders actually working. All prices are in chart price units. */
+    private record LiveTrade(boolean isLong, String symbol, int posQty, double avgEntry, double avgFill,
+                             double slipTicks, double slipDollars, double realRisk, double riskBudget,
+                             double overMaxBy, Double stopPrice, int stopQty, double stopPoints,
+                             java.util.List<Leg> targets, java.util.List<String> warnings) {}
+
     // Cached geometry so Study.onClick() can hit-test without reaching into the Figure
     private Rectangle buyButtonBounds;
     private Rectangle sellButtonBounds;
@@ -428,6 +457,7 @@ public class RiskCalculator extends Study {
     public void onBarUpdate(OrderContext ctx) {
         if (ctx.getDataContext().isLoadingData()) return;
         reconcileWithAccount(ctx);
+        refreshLiveTrade(ctx);
 
         Enums.OrderAction action = pendingAction;
         if (action == null) return;
@@ -1033,7 +1063,14 @@ public class RiskCalculator extends Study {
             // so it can never keep trailing the market between submit and fill. Replaced by the real
             // average fill price in handleEntryFilled().
             armedEntryPrice = marketPx;
+            submitRefPrice = marketPx;
             expectedTradeInstrument = tradeInstr;
+            info(String.format("SUBMIT %s qty=%d | order sized @ %s (bid %s / ask %s / last close %s) | "
+                            + "panel was showing qty=%d @ %s | SL %s",
+                    isLong ? "BUY" : "SELL", quantity, instr.format(marketPx),
+                    instr.format(instr.getBidPrice()), instr.format(instr.getAskPrice()),
+                    instr.format(getLatestPrice(dataCtx)), lastPanelQty, instr.format(lastPanelSizingPx),
+                    instr.format(sl)));
             // DELIBERATELY submitted without an explicit instrument (the 2-arg overload, not
             // createMarketOrder(tradeInstr, action, quantity) as flattenInstrument() uses). The
             // original review's own testing showed this implicit call already fills correctly on
@@ -1458,7 +1495,162 @@ public class RiskCalculator extends Study {
                 instr.format(avgFill), instr.format(roundedSl), instr.format(target));
         statusIsError = false;
         orderInFlight.set(false);
+        refreshLiveTrade(ctx); // flip the info box to real numbers immediately, not on the next tick
         notifyRedraw();
+    }
+
+    /**
+     * Rebuilds the live-trade snapshot from what is REALLY open: the account position and average entry
+     * price for the traded instrument, and the stop/target orders currently resting (ctx.getActiveOrders()),
+     * rather than from the planning fields. This is what lets the info box show the true contract count,
+     * slippage, risk and protective levels after a market fill - and what makes it notice a stop/target
+     * that no longer matches the position.
+     *
+     * Runs on the order thread (needs an OrderContext); the UI thread only ever reads the finished,
+     * immutable snapshot. Display only - it never submits, cancels or modifies anything.
+     *
+     * For the first few seconds after a fill the account position is still updating progressively, so
+     * during that window the entry order's own filled quantity/price are used and mismatch checks are off.
+     */
+    private void refreshLiveTrade(OrderContext ctx) {
+        Order entry = entryOrder;
+        Double armedSl = armedStopLossPrice;
+        if (entry == null || armedSl == null || bracketQuantity <= 0) return;
+        try {
+            float filled = entry.getFilledAsFloat();
+            if (filled <= 0) return;
+            boolean isLong = entry.isBuy();
+            Instrument chartInstr = ctx.getInstrument();
+            Instrument tradeInstr = expectedTradeInstrument != null
+                    ? expectedTradeInstrument
+                    : resolveTradeInstrument(ctx.getDataContext(), chartInstr);
+            Instrument moneyInstr = tradeInstr != null ? tradeInstr : chartInstr;
+            if (moneyInstr == null) return;
+            double pointSize = moneyInstr.getPointSize();
+            double pointValue = moneyInstr.getPointValue();
+            double tickSize = moneyInstr.getTickSize();
+            if (pointSize <= 0 || pointValue <= 0) return;
+
+            long now = System.currentTimeMillis();
+            boolean inHold = now < reconcileHoldUntilMs;
+
+            // Real position + average entry (account level). Falls back to the entry order's own fill.
+            double fillPx = entry.getAvgFillPrice();
+            double posQty = filled;
+            double avgEntry = fillPx;
+            if (!inHold) {
+                try {
+                    float ap = tradeInstr != null ? ctx.getAccountPositionAsFloat(tradeInstr)
+                                                  : ctx.getAccountPositionAsFloat();
+                    if (ap != 0) {
+                        posQty = Math.abs(ap);
+                        float aa = tradeInstr != null ? ctx.getAccountAvgEntryPrice(tradeInstr)
+                                                      : ctx.getAccountAvgEntryPrice();
+                        if (aa > 0 && !Float.isNaN(aa)) avgEntry = aa;
+                    }
+                } catch (Exception ignored) { /* keep the order-based fallback */ }
+            }
+            int pos = (int) Math.round(posQty);
+
+            // Slippage vs the price the order was sized against (positive = worse than expected).
+            double ref = submitRefPrice;
+            double slipDist = ref > 0 ? (isLong ? fillPx - ref : ref - fillPx) : 0;
+            double slipTicks = tickSize > 0 ? slipDist / tickSize : 0;
+            double slipDollars = (slipDist / pointSize) * pointValue * filled;
+
+            // The protective orders actually resting at the broker (remaining working size, not original size).
+            Double stopPx = null;
+            int stopQty = 0;
+            java.util.List<Leg> targets = new ArrayList<>();
+            for (Order o : ctx.getActiveOrders()) {
+                if (o == null || !o.isActive() || sameOrder(o, entry)) continue;
+                if (o.isBuy() == isLong) continue; // exit orders only
+                if (!orderOnInstrument(o, tradeInstr)) continue;
+                int working = (int) Math.round(o.getQuantityAsFloat() - o.getFilledAsFloat());
+                if (working <= 0) continue;
+                Enums.OrderType type = o.getType();
+                if (type == Enums.OrderType.STOP) {
+                    Float sp = o.getStopPrice();
+                    if (sp == null) continue;
+                    stopQty += working;
+                    // If more than one stop is resting, risk is judged against the worst-placed one.
+                    stopPx = stopPx == null ? Double.valueOf(sp)
+                            : Double.valueOf(isLong ? Math.min(stopPx, sp) : Math.max(stopPx, sp));
+                } else if (type == Enums.OrderType.LIMIT) {
+                    Float lp = o.getLimitPrice();
+                    if (lp != null) targets.add(new Leg(lp, working));
+                }
+            }
+            // Right after submission the orders may not be listed yet - use the ones we just placed.
+            if (inHold) {
+                if (stopPx == null && stopOrder != null && stopOrder.getStopPrice() != null) {
+                    stopPx = Double.valueOf(stopOrder.getStopPrice());
+                    stopQty = bracketQuantity;
+                }
+                if (targets.isEmpty() && targetOrder != null && targetOrder.getLimitPrice() != null) {
+                    targets.add(new Leg(targetOrder.getLimitPrice(), bracketQuantity));
+                }
+            }
+            targets.sort((a, b) -> isLong ? Double.compare(a.price(), b.price()) : Double.compare(b.price(), a.price()));
+
+            // Real risk: real position x distance from real entry to the stop actually working.
+            double slForRisk = stopPx != null ? stopPx : armedSl;
+            double lossDist = isLong ? avgEntry - slForRisk : slForRisk - avgEntry;
+            double riskPerContract = Math.max(lossDist, 0) / pointSize * pointValue;
+            double realRisk = riskPerContract * posQty;
+            double budget = Math.min(getSettings().getInteger(FIXED_RISK_AMOUNT, 1000),
+                    getSettings().getInteger(MAX_ALLOWED_RISK, DEFAULT_MAX_ALLOWED_RISK));
+            double overMaxBy = realRisk > budget + 0.5 ? realRisk - budget : 0;
+
+            // Bracket vs position consistency (only once the account position has settled).
+            java.util.List<String> raw = new ArrayList<>();
+            if (!inHold) {
+                if (stopPx == null) {
+                    raw.add("\u26A0 NO STOP ORDER");
+                } else if (stopQty != pos) {
+                    raw.add("\u26A0 STOP " + stopQty + " vs POS " + pos);
+                }
+                int tpQty = 0;
+                for (Leg l : targets) tpQty += l.qty();
+                if (!targets.isEmpty() && tpQty != pos) {
+                    raw.add("\u26A0 TP " + tpQty + " vs POS " + pos);
+                }
+            }
+            java.util.List<String> warnings = java.util.List.of();
+            if (raw.isEmpty()) {
+                mismatchSinceMs = 0;
+            } else {
+                if (mismatchSinceMs == 0) mismatchSinceMs = now;
+                if (now - mismatchSinceMs >= MISMATCH_DEBOUNCE_MS) warnings = java.util.List.copyOf(raw);
+            }
+            String warnKey = String.join("|", warnings);
+            if (!warnKey.equals(lastLiveWarnKey)) {
+                lastLiveWarnKey = warnKey;
+                if (!warnings.isEmpty()) {
+                    warning("Live trade check: " + warnKey + " (position " + pos + ", entry order filled "
+                            + (int) filled + ")");
+                }
+            }
+
+            liveTrade = new LiveTrade(isLong, moneyInstr.getSymbol(), pos, avgEntry, fillPx, slipTicks,
+                    slipDollars, realRisk, budget, overMaxBy, stopPx, stopQty,
+                    Math.max(lossDist, 0) / pointSize, java.util.List.copyOf(targets), warnings);
+            notifyRedraw();
+        } catch (Exception e) {
+            // Display-only: on any read failure keep the last good snapshot rather than disturbing the trade.
+        }
+    }
+
+    /** True if the order is for the traded instrument (or if either side is unknown, so can't be ruled out). */
+    private boolean orderOnInstrument(Order o, Instrument tradeInstr) {
+        if (tradeInstr == null) return true;
+        try {
+            Instrument oi = o.getInstrument();
+            if (oi == null || oi.getSymbol() == null) return true;
+            return oi.getSymbol().equals(tradeInstr.getSymbol());
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     private void resetBracket() {
@@ -1469,6 +1661,10 @@ public class RiskCalculator extends Study {
         armedEntryPrice = null;
         expectedTradeInstrument = null;
         bracketQuantity = 0;
+        submitRefPrice = 0;
+        liveTrade = null;
+        mismatchSinceMs = 0;
+        lastLiveWarnKey = "";
         dragInProgress = false;
         justFinishedResize = false;
         showEntryGhost = false;
@@ -1892,6 +2088,32 @@ public class RiskCalculator extends Study {
 
     private record PositionSizeResult(int positionSize, boolean warning, String symbol) {}
 
+    /**
+     * The entry price the planning displays (info box + position-size label) should size against.
+     * In market-entry mode (locked to market, nothing live) a click sizes off the ask for a long / bid
+     * for a short - not the last trade price the entry line follows - so the display uses that same quote
+     * (via resolveEntryPrice(), the exact function executeEntry() uses). Direction is implied by which side
+     * of price the stop sits on, the same rule executeEntry() enforces. Anywhere that doesn't apply (a
+     * fixed entry you dragged yourself, a live trade, no stop yet, no usable quote) the entry line's price
+     * is used unchanged.
+     */
+    private Double getSizingEntryPrice(Instrument instr) {
+        if (entryPrice == null) return null;
+        if (!lockedToMarket || armedStopLossPrice != null || stopLossPrice == null || instr == null) return entryPrice;
+        boolean isLong = entryPrice > stopLossPrice;
+        double px;
+        try {
+            px = resolveEntryPrice(instr, isLong ? Enums.OrderAction.BUY : Enums.OrderAction.SELL);
+        } catch (Exception e) {
+            return entryPrice;
+        }
+        if (px <= 0 || Double.isNaN(px)) return entryPrice;
+        // Stop inside the spread / on the wrong side of the quote: executeEntry() would refuse, so don't
+        // present a different number here.
+        if (isLong ? px <= stopLossPrice : px >= stopLossPrice) return entryPrice;
+        return px;
+    }
+
     /** Planning-only display calc. Delegates to computeQuantity() - the SAME method the real
      *  order path (executeEntry) uses, including the max-contracts cap, the slippage buffer,
      *  and Cross-Trade-aware instrument resolution - so this box and the exec panel's "Qty"
@@ -1899,12 +2121,19 @@ public class RiskCalculator extends Study {
      *  size to. (Previously this ran its own separate, simpler calculation that skipped both
      *  the cap and the slippage buffer - see write-up, item 7.) */
     private PositionSizeResult calculatePositionSize(DataContext ctx) {
+        // While a trade is live, report the REAL position (see refreshLiveTrade()), not a re-run of the plan.
+        LiveTrade lt = liveTrade;
+        if (lt != null) {
+            return new PositionSizeResult(lt.posQty(), lt.overMaxBy() > 0 || !lt.warnings().isEmpty(), lt.symbol());
+        }
+
         if (entryPrice == null || stopLossPrice == null || cachedSettings == null) {
             return new PositionSizeResult(0, false, null);
         }
 
         Instrument instr = ctx != null ? ctx.getInstrument() : null;
         if (instr == null) return new PositionSizeResult(0, false, null);
+        Double sizingPx = getSizingEntryPrice(instr);
 
         // Display-only sizing instrument: independent of execution. If the user has opted into
         // showing micro-contract math and picked a micro instrument, size against that -
@@ -1921,13 +2150,13 @@ public class RiskCalculator extends Study {
                 ? Integer.MAX_VALUE
                 : cachedSettings.maxContracts;
 
-        int qty = computeQuantityForInstrument(moneyInstr, entryPrice, stopLossPrice,
+        int qty = computeQuantityForInstrument(moneyInstr, sizingPx, stopLossPrice,
                 cachedSettings.slippageTicks, cachedSettings.fixedRiskAmount, cap);
 
         // A planned trade (real stop distance set) that sizes to 0 means the risk-per-contract
         // exceeds the configured budget - the same condition executeEntry() would refuse to
         // submit. Warn here rather than silently showing 0.
-        boolean warning = qty <= 0 && Math.abs(entryPrice - stopLossPrice) > 0;
+        boolean warning = qty <= 0 && Math.abs(sizingPx - stopLossPrice) > 0;
 
         String symbol = moneyInstr != null ? moneyInstr.getSymbol() : null;
 
@@ -1959,7 +2188,7 @@ public class RiskCalculator extends Study {
             if (!showPosSize) return;
 
             PositionSizeResult result = calculatePositionSize(ctx.getDataContext());
-            posSizeText = "Position Size: " + result.positionSize()
+            posSizeText = (liveTrade != null ? "Position: " : "Position Size: ") + result.positionSize()
                     + (result.symbol() != null ? " " + result.symbol() : "");
             posSizeWarning = result.warning();
 
@@ -2054,21 +2283,26 @@ public class RiskCalculator extends Study {
             double rr = cachedSettings.tradeRR;
             int maxContracts = cachedSettings.maxContracts;
 
-            double stopDistance = (entryPrice != null && stopLossPrice != null)
-                    ? Math.abs(entryPrice - stopLossPrice) : 0;
+            // Planning numbers size against the same price a click would (see getSizingEntryPrice()).
+            LiveTrade lt = liveTrade;
+            Double planEntry = getSizingEntryPrice(instr);
+            double stopDistance = (planEntry != null && stopLossPrice != null)
+                    ? Math.abs(planEntry - stopLossPrice) : 0;
             int qty = 0;
             double actualRisk = 0;
             double targetPreview = 0;
             if (instr != null && stopDistance > 0) {
-                qty = computeQuantity(dataCtx, instr, entryPrice, stopLossPrice, cachedSettings.slippageTicks,
+                qty = computeQuantity(dataCtx, instr, planEntry, stopLossPrice, cachedSettings.slippageTicks,
                         (int) fixedRisk, maxContracts);
                 double riskPerContract = (stopDistance / moneyInstr.getPointSize()) * moneyInstr.getPointValue();
                 actualRisk = qty * riskPerContract;
-                boolean isLong = entryPrice > stopLossPrice;
-                targetPreview = isLong ? entryPrice + stopDistance * rr : entryPrice - stopDistance * rr;
+                boolean isLong = planEntry > stopLossPrice;
+                targetPreview = isLong ? planEntry + stopDistance * rr : planEntry - stopDistance * rr;
             }
+            lastPanelSizingPx = planEntry != null ? planEntry : 0;
+            lastPanelQty = qty;
 
-            canTrade = qty > 0 && getState() == Enums.StrategyState.ACTIVE && !orderInFlight.get();
+            canTrade = lt == null && qty > 0 && getState() == Enums.StrategyState.ACTIVE && !orderInFlight.get();
 
             // Pre-trade routing conflict (write-up item 9) - block the buttons and surface why
             // BEFORE the user attempts to click, not just after (executeEntry() has its own hard
@@ -2088,18 +2322,22 @@ public class RiskCalculator extends Study {
             if (routingConflict != null) {
                 lines.add("\u26A0 ROUTING CONFLICT");
             }
-            lines.add("Risk $" + (int) fixedRisk + "  R:R " + Util.formatDouble(rr, 1));
-            if (fixedRisk > cachedSettings.maxAllowedRisk) {
-                lines.add("\u26A0 RISK > MAX $" + cachedSettings.maxAllowedRisk + " - BLOCKED");
-            }
-            if (stopDistance > 0) {
-                double slPoints = moneyInstr != null && moneyInstr.getPointSize() > 0 ? stopDistance / moneyInstr.getPointSize() : 0;
-                lines.add("Qty " + qty + "  Actual $" + Util.formatDouble(actualRisk, 0));
-                lines.add("SL " + (instr != null ? instr.format(stopLossPrice) : stopLossPrice)
-                        + " (" + Util.formatDouble(slPoints, 1) + "p)");
-                lines.add("TP " + (instr != null ? instr.format(targetPreview) : targetPreview));
+            if (lt != null) {
+                addLiveTradeLines(lines, lt, instr);
             } else {
-                lines.add("Set entry + SL to size a trade");
+                lines.add("Risk $" + (int) fixedRisk + "  R:R " + Util.formatDouble(rr, 1));
+                if (fixedRisk > cachedSettings.maxAllowedRisk) {
+                    lines.add("\u26A0 RISK > MAX $" + cachedSettings.maxAllowedRisk + " - BLOCKED");
+                }
+                if (stopDistance > 0) {
+                    double slPoints = moneyInstr != null && moneyInstr.getPointSize() > 0 ? stopDistance / moneyInstr.getPointSize() : 0;
+                    lines.add("Qty " + qty + "  Actual $" + Util.formatDouble(actualRisk, 0));
+                    lines.add("SL " + (instr != null ? instr.format(stopLossPrice) : stopLossPrice)
+                            + " (" + Util.formatDouble(slPoints, 1) + "p)");
+                    lines.add("TP " + (instr != null ? instr.format(targetPreview) : targetPreview));
+                } else {
+                    lines.add("Set entry + SL to size a trade");
+                }
             }
             // Live R-multiple readout while a bracket is actually live - uses the frozen armed
             // entry/SL (not the live-drifting planning fields) so it reads correctly regardless
@@ -2168,6 +2406,38 @@ public class RiskCalculator extends Study {
             sellButtonBounds = sellRect;
 
             setBounds(new Rectangle(panelX, panelY, PANEL_WIDTH, panelHeight));
+        }
+
+        /** Info-box lines for an open trade - everything here comes from the live snapshot (real position,
+         *  real fill, orders actually resting), never from the planning fields. */
+        private void addLiveTradeLines(java.util.List<String> lines, LiveTrade lt, Instrument instr) {
+            lines.add((lt.isLong() ? "LONG " : "SHORT ") + lt.posQty() + " @ " + fmtPx(instr, lt.avgEntry()));
+            double t = lt.slipTicks();
+            String ticks = Math.abs(t - Math.rint(t)) < 0.05 ? String.valueOf((long) Math.rint(t))
+                                                              : Util.formatDouble(t, 1);
+            String dollars = (lt.slipDollars() < 0 ? "-$" : "$") + Util.formatDouble(Math.abs(lt.slipDollars()), 0);
+            lines.add("Slip " + (t > 0.05 ? "+" : "") + ticks + "t (" + dollars + ")");
+            lines.add("Real $" + Util.formatDouble(lt.realRisk(), 0) + "  Max $" + Util.formatDouble(lt.riskBudget(), 0));
+            if (lt.overMaxBy() > 0) {
+                lines.add("\u26A0 OVER MAX by $" + Util.formatDouble(lt.overMaxBy(), 0));
+            }
+            if (lt.stopPrice() != null) {
+                lines.add("SL " + fmtPx(instr, lt.stopPrice()) + " x" + lt.stopQty()
+                        + " (" + Util.formatDouble(lt.stopPoints(), 1) + "p)");
+            } else {
+                lines.add("SL: none resting");
+            }
+            java.util.List<Leg> tps = lt.targets();
+            for (int i = 0; i < tps.size(); i++) {
+                String label = tps.size() > 1 ? "TP" + (i + 1) : "TP";
+                lines.add(label + " " + fmtPx(instr, tps.get(i).price()) + " x" + tps.get(i).qty());
+            }
+            if (tps.isEmpty()) lines.add("TP: none resting");
+            lines.addAll(lt.warnings());
+        }
+
+        private String fmtPx(Instrument instr, double px) {
+            return instr != null ? instr.format(px) : Util.formatDouble(px, 2);
         }
 
         @Override
