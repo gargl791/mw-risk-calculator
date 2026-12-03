@@ -100,7 +100,7 @@ The execution panel has two modes.
 | `Risk $… R:R …` | Your fixed risk and target ratio |
 | `Qty n  Actual $…` | Contracts the stop allows, and the dollar risk of that quantity at the displayed entry (before slippage) |
 | `SL … (Np)` | Stop price and its distance in points |
-| `TP …` | Where the take-profit would be placed |
+| `TP … (Np)` | Where the take-profit would be placed, and its distance in points |
 
 In locked mode the quantity is sized against the **same price a click would use**: the ask for a long, the bid for a short (direction is implied by which side of price your stop is on). The entry line itself still follows the last traded price, so the displayed quantity matches the order rather than the line. If no usable quote is available it falls back to the last price.
 
@@ -113,8 +113,8 @@ MES
 LONG 6 @ 6012.50
 Slip +2t ($15)
 Real $330  Max $350
-SL 6001.50 x6 (11.0p)
-TP 6029.00 x6
+SL 6001.50 x6 (11.00p)
+TP 6029.00 x6 (16.50p)
 R: +0.42
 Filled 6 @ 6012.50 | SL … | TP …
 ```
@@ -125,8 +125,8 @@ Filled 6 @ 6012.50 | SL … | TP …
 | `Slip +Nt ($X)` | How far the fill was from the price the order was sized against, in ticks and dollars. Positive = worse than expected, negative = price improvement |
 | `Real $A  Max $B` | Real dollar risk (real contracts × distance from real entry to the stop that is actually resting) against your risk ceiling (the lower of Fixed Risk Amount and Max Allowed Risk) |
 | `⚠ OVER MAX by $X` | Real risk exceeds that ceiling, typically after a large slip |
-| `SL price xN (Np)` | The stop order actually working, its quantity and its distance from entry |
-| `TP price xN` | Each resting take-profit order (numbered if there are several) |
+| `SL price xN (Np)` | The stop order actually working, its quantity and its distance from entry in points |
+| `TP price xN (Np)` | Each resting take-profit order (numbered if there are several), its quantity and its distance from entry in points |
 | `R: ±x` | Open profit/loss in multiples of the original risk |
 
 Warnings appear when the protective orders no longer match the position, and only after the mismatch has persisted for about a second and a half, so the brief cancel/resubmit gap after a partial fill does not flash:
@@ -134,6 +134,8 @@ Warnings appear when the protective orders no longer match the position, and onl
 - `⚠ NO STOP ORDER`: a position is open but no stop is resting.
 - `⚠ STOP 5 vs POS 6`: the resting stop covers a different number of contracts than the position.
 - `⚠ TP 5 vs POS 6`: same, for the take-profit.
+
+Point distances are shown with as many decimals as the instrument's tick size needs: contracts with a 0.25 tick (ES, NQ and their micros) show two, for example `20.25p`; a 0.1 tick (GC) shows one; a whole-point tick shows none. This is derived from the instrument automatically. The panel also widens by itself when a line is too long for the default width.
 
 The **Position Size** label next to the lock icon also switches to the real position (`Position: 6 MES`) while a trade is open, and shows a warning symbol if the risk is over the ceiling or a mismatch is flagged. The BUY/SELL buttons grey out while a trade is open.
 

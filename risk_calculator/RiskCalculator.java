@@ -191,7 +191,7 @@ public class RiskCalculator extends Study {
     private volatile int lastPanelQty;
 
     /** One resting exit order (a stop, or one take-profit target). */
-    private record Leg(double price, int qty) {}
+    private record Leg(double price, int qty, double points) {}
 
     /** Immutable snapshot of the open trade as it really is: position, fill, slippage, real risk, and
      *  the protective orders actually working. All prices are in chart price units. */
@@ -216,6 +216,7 @@ public class RiskCalculator extends Study {
     private boolean panelDragInProgress;
     private int lastPanelX, lastPanelY;
     private int lastPanelHeight;
+    private int lastPanelWidth = PANEL_WIDTH;
 
     private static class CachedSettings {
         final int hoverWidth;
@@ -1578,7 +1579,7 @@ public class RiskCalculator extends Study {
                             : Double.valueOf(isLong ? Math.min(stopPx, sp) : Math.max(stopPx, sp));
                 } else if (type == Enums.OrderType.LIMIT) {
                     Float lp = o.getLimitPrice();
-                    if (lp != null) targets.add(new Leg(lp, working));
+                    if (lp != null) targets.add(new Leg(lp, working, (isLong ? lp - avgEntry : avgEntry - lp) / pointSize));
                 }
             }
             // Right after submission the orders may not be listed yet - use the ones we just placed.
@@ -1588,7 +1589,8 @@ public class RiskCalculator extends Study {
                     stopQty = bracketQuantity;
                 }
                 if (targets.isEmpty() && targetOrder != null && targetOrder.getLimitPrice() != null) {
-                    targets.add(new Leg(targetOrder.getLimitPrice(), bracketQuantity));
+                    double tp = targetOrder.getLimitPrice();
+                    targets.add(new Leg(tp, bracketQuantity, (isLong ? tp - avgEntry : avgEntry - tp) / pointSize));
                 }
             }
             targets.sort((a, b) -> isLong ? Double.compare(a.price(), b.price()) : Double.compare(b.price(), a.price()));
@@ -1931,7 +1933,7 @@ public class RiskCalculator extends Study {
             // Drag only from the header strip (symbol line) at the top of the panel. Buttons sit
             // at the bottom, so a click on BUY/SELL can never start a panel drag.
             int headerBottom = lastPanelY + PANEL_PADDING + PANEL_LINE_HEIGHT + 2;
-            return x >= lastPanelX && x <= lastPanelX + PANEL_WIDTH
+            return x >= lastPanelX && x <= lastPanelX + lastPanelWidth
                     && y >= lastPanelY && y <= headerBottom;
         }
 
@@ -2087,6 +2089,23 @@ public class RiskCalculator extends Study {
     }
 
     private record PositionSizeResult(int positionSize, boolean warning, String symbol) {}
+
+    /**
+     * Decimal places needed to show a price distance on this instrument exactly, derived from its tick
+     * size: 0.25 (ES, NQ) -> 2, 0.1 (GC) -> 1, 0.01 (CL) -> 2, 1.0 -> 0. Any move on the instrument is a
+     * whole number of ticks, so this is the fewest places that never rounds a real distance
+     * (20.25 points must not read as 20.3). Falls back to 2 if the tick size is unavailable.
+     */
+    private static int priceDecimals(Instrument instr) {
+        if (instr == null) return 2;
+        double tick = instr.getTickSize();
+        if (tick <= 0 || Double.isNaN(tick)) return 2;
+        for (int d = 0; d <= 6; d++) {
+            double scaled = tick * Math.pow(10, d);
+            if (Math.abs(scaled - Math.rint(scaled)) < 1e-6) return d;
+        }
+        return 6;
+    }
 
     /**
      * The entry price the planning displays (info box + position-size label) should size against.
@@ -2255,6 +2274,7 @@ public class RiskCalculator extends Study {
     private class ExecutionPanelFigure extends Figure {
         private boolean visible;
         private int panelX, panelY, panelHeight;
+        private int panelWidth = PANEL_WIDTH;
         private String[] infoLines;
         private Rectangle buyRect;
         private Rectangle sellRect;
@@ -2331,10 +2351,12 @@ public class RiskCalculator extends Study {
                 }
                 if (stopDistance > 0) {
                     double slPoints = moneyInstr != null && moneyInstr.getPointSize() > 0 ? stopDistance / moneyInstr.getPointSize() : 0;
+                    double tpPoints = slPoints * rr;
                     lines.add("Qty " + qty + "  Actual $" + Util.formatDouble(actualRisk, 0));
                     lines.add("SL " + (instr != null ? instr.format(stopLossPrice) : stopLossPrice)
-                            + " (" + Util.formatDouble(slPoints, 1) + "p)");
-                    lines.add("TP " + (instr != null ? instr.format(targetPreview) : targetPreview));
+                            + " (" + fmtPts(instr, slPoints) + "p)");
+                    lines.add("TP " + (instr != null ? instr.format(targetPreview) : targetPreview)
+                            + " (" + fmtPts(instr, tpPoints) + "p)");
                 } else {
                     lines.add("Set entry + SL to size a trade");
                 }
@@ -2355,6 +2377,14 @@ public class RiskCalculator extends Study {
             lines.add(statusMessage);
             infoLines = lines.toArray(new String[0]);
 
+            // Widen the panel to fit its longest line (never narrower than the default), so longer
+            // live-trade lines such as "TP 27484.00 x10 (58.25p)" are not clipped.
+            Font measureBase = cachedSettings.fontInfo != null ? cachedSettings.fontInfo.getFont() : new Font("SansSerif", Font.PLAIN, 12);
+            FontMetrics measureFm = metricsFor(measureBase.deriveFont(PANEL_FONT_SIZE));
+            int widest = 0;
+            for (String l : infoLines) widest = Math.max(widest, measureFm.stringWidth(l));
+            panelWidth = Math.max(PANEL_WIDTH, widest + PANEL_PADDING * 2 + 2);
+
             int textBlockHeight = infoLines.length * PANEL_LINE_HEIGHT;
             panelHeight = PANEL_PADDING * 2 + textBlockHeight + PANEL_BUTTON_HEIGHT * 2 + PANEL_BUTTON_GAP * 2;
 
@@ -2365,13 +2395,13 @@ public class RiskCalculator extends Study {
             String corner = cachedSettings.execPanelPos;
             int margin = 10;
             if (CORNER_TOP_RIGHT.equals(corner)) {
-                panelX = bounds.x + bounds.width - PANEL_WIDTH - margin;
+                panelX = bounds.x + bounds.width - panelWidth - margin;
                 panelY = bounds.y + margin;
             } else if (CORNER_BOTTOM_LEFT.equals(corner)) {
                 panelX = bounds.x + margin;
                 panelY = bounds.y + bounds.height - panelHeight - margin;
             } else if (CORNER_BOTTOM_RIGHT.equals(corner)) {
-                panelX = bounds.x + bounds.width - PANEL_WIDTH - margin;
+                panelX = bounds.x + bounds.width - panelWidth - margin;
                 panelY = bounds.y + bounds.height - panelHeight - margin;
             } else {
                 panelX = bounds.x + margin;
@@ -2388,8 +2418,9 @@ public class RiskCalculator extends Study {
             lastPanelX = panelX;
             lastPanelY = panelY;
             lastPanelHeight = panelHeight;
+            lastPanelWidth = panelWidth;
 
-            int buttonWidth = PANEL_WIDTH - PANEL_PADDING * 2;
+            int buttonWidth = panelWidth - PANEL_PADDING * 2;
             int buyY = panelY + PANEL_PADDING + textBlockHeight + PANEL_BUTTON_GAP;
             buyRect = new Rectangle(panelX + PANEL_PADDING, buyY, buttonWidth, PANEL_BUTTON_HEIGHT);
             int sellY = buyY + PANEL_BUTTON_HEIGHT + PANEL_BUTTON_GAP;
@@ -2405,7 +2436,7 @@ public class RiskCalculator extends Study {
             buyButtonBounds = buyRect;
             sellButtonBounds = sellRect;
 
-            setBounds(new Rectangle(panelX, panelY, PANEL_WIDTH, panelHeight));
+            setBounds(new Rectangle(panelX, panelY, panelWidth, panelHeight));
         }
 
         /** Info-box lines for an open trade - everything here comes from the live snapshot (real position,
@@ -2423,17 +2454,23 @@ public class RiskCalculator extends Study {
             }
             if (lt.stopPrice() != null) {
                 lines.add("SL " + fmtPx(instr, lt.stopPrice()) + " x" + lt.stopQty()
-                        + " (" + Util.formatDouble(lt.stopPoints(), 1) + "p)");
+                        + " (" + fmtPts(instr, lt.stopPoints()) + "p)");
             } else {
                 lines.add("SL: none resting");
             }
             java.util.List<Leg> tps = lt.targets();
             for (int i = 0; i < tps.size(); i++) {
                 String label = tps.size() > 1 ? "TP" + (i + 1) : "TP";
-                lines.add(label + " " + fmtPx(instr, tps.get(i).price()) + " x" + tps.get(i).qty());
+                lines.add(label + " " + fmtPx(instr, tps.get(i).price()) + " x" + tps.get(i).qty()
+                        + " (" + fmtPts(instr, tps.get(i).points()) + "p)");
             }
             if (tps.isEmpty()) lines.add("TP: none resting");
             lines.addAll(lt.warnings());
+        }
+
+        /** A distance in points, with as many decimals as the instrument's tick size needs. */
+        private String fmtPts(Instrument instr, double points) {
+            return Util.formatDouble(points, priceDecimals(instr));
         }
 
         private String fmtPx(Instrument instr, double px) {
@@ -2445,7 +2482,7 @@ public class RiskCalculator extends Study {
             if (!visible) return;
 
             gc.setColor(bgColor);
-            gc.fillRoundRect(panelX, panelY, PANEL_WIDTH, panelHeight, 6, 6);
+            gc.fillRoundRect(panelX, panelY, panelWidth, panelHeight, 6, 6);
 
             gc.setFont(font);
             gc.setColor(textColor);
