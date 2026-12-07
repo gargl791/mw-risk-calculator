@@ -122,7 +122,12 @@ public class RiskCalculator extends Study {
     private static final String CORNER_BOTTOM_LEFT = "bottomLeft";
     private static final String CORNER_BOTTOM_RIGHT = "bottomRight";
     private static final int LABEL_OFFSET_Y = 4;
-    private static final int PANEL_WIDTH = 152;
+    // The info box is a FIXED size: fixed width, fixed number of rows. Content that is too long is cut
+    // with an ellipsis; it never widens or lengthens the box.
+    private static final int PANEL_WIDTH = 180;
+    private static final int PANEL_BODY_ROWS = 5;   // main data rows (planning or live)
+    private static final int PANEL_MSG_ROWS = 2;    // warnings + status share these rows
+    private static final int PANEL_ROWS = 1 + PANEL_BODY_ROWS + PANEL_MSG_ROWS; // symbol, body, messages
     private static final int PANEL_PADDING = 6;
     private static final int PANEL_LINE_HEIGHT = 13;
     private static final int PANEL_BUTTON_HEIGHT = 20;
@@ -2330,40 +2335,43 @@ public class RiskCalculator extends Study {
             String routingConflict = checkRoutingConflict(dataCtx, instr);
             if (routingConflict != null) canTrade = false;
 
-            java.util.List<String> lines = new ArrayList<>();
+            Font measureBase = cachedSettings.fontInfo != null ? cachedSettings.fontInfo.getFont() : new Font("SansSerif", Font.PLAIN, 12);
+            FontMetrics measureFm = metricsFor(measureBase.deriveFont(PANEL_FONT_SIZE));
+            int textMaxPx = PANEL_WIDTH - PANEL_PADDING * 2;
+
+            java.util.List<String> body = new ArrayList<>();
+            java.util.List<String> alerts = new ArrayList<>();
             String chartSymbol = instr != null ? instr.getSymbol() : "";
             // Reflects the REAL routing (auto-detected via getTradeInstrument(), falling back to
-            // the manual setting), not just whether the manual override is populated - so this
-            // stays accurate even if the user forgets to set/clear the manual field.
+            // the manual setting), not just whether the manual override is populated.
             boolean crossActive = moneyInstr != null && instr != null
                     && !moneyInstr.getSymbol().equals(instr.getSymbol());
             String symbolLine = crossActive ? (chartSymbol + " \u2192 " + moneyInstr.getSymbol()) : chartSymbol;
-            lines.add(symbolLine);
             if (routingConflict != null) {
-                lines.add("\u26A0 ROUTING CONFLICT");
+                alerts.add("\u26A0 ROUTING CONFLICT");
             }
             if (lt != null) {
-                addLiveTradeLines(lines, lt, instr);
+                addLiveTradeLines(body, alerts, lt, instr);
             } else {
-                lines.add("Risk $" + (int) fixedRisk + "  R:R " + Util.formatDouble(rr, 1));
+                body.add("Risk $" + (int) fixedRisk + "  R:R " + Util.formatDouble(rr, 1));
                 if (fixedRisk > cachedSettings.maxAllowedRisk) {
-                    lines.add("\u26A0 RISK > MAX $" + cachedSettings.maxAllowedRisk + " - BLOCKED");
+                    alerts.add("\u26A0 RISK > MAX $" + cachedSettings.maxAllowedRisk + " - BLOCKED");
                 }
                 if (stopDistance > 0) {
                     double slPoints = moneyInstr != null && moneyInstr.getPointSize() > 0 ? stopDistance / moneyInstr.getPointSize() : 0;
                     double tpPoints = slPoints * rr;
-                    lines.add("Qty " + qty + "  Actual $" + Util.formatDouble(actualRisk, 0));
-                    lines.add("SL " + (instr != null ? instr.format(stopLossPrice) : stopLossPrice)
+                    body.add("Qty " + qty + "  Actual $" + Util.formatDouble(actualRisk, 0));
+                    body.add("SL " + (instr != null ? instr.format(stopLossPrice) : stopLossPrice)
                             + " (" + fmtPts(instr, slPoints) + "p)");
-                    lines.add("TP " + (instr != null ? instr.format(targetPreview) : targetPreview)
+                    body.add("TP " + (instr != null ? instr.format(targetPreview) : targetPreview)
                             + " (" + fmtPts(instr, tpPoints) + "p)");
                 } else {
-                    lines.add("Set entry + SL to size a trade");
+                    body.add("Set entry + SL to size a trade");
                 }
             }
             // Live R-multiple readout while a bracket is actually live - uses the frozen armed
-            // entry/SL (not the live-drifting planning fields) so it reads correctly regardless
-            // of what lockedToMarket is doing to entryPrice in the background.
+            // entry/SL so it reads correctly regardless of what lockedToMarket does to entryPrice.
+            String rLine = "";
             if (armedEntryPrice != null && armedStopLossPrice != null && instr != null) {
                 double armedRisk = Math.abs(armedEntryPrice - armedStopLossPrice);
                 if (armedRisk > 0) {
@@ -2371,21 +2379,41 @@ public class RiskCalculator extends Study {
                     boolean isLongLive = armedEntryPrice > armedStopLossPrice;
                     double rMultiple = isLongLive ? (currentPx - armedEntryPrice) / armedRisk
                                                    : (armedEntryPrice - currentPx) / armedRisk;
-                    lines.add("R: " + (rMultiple >= 0 ? "+" : "") + Util.formatDouble(rMultiple, 2));
+                    rLine = "R: " + (rMultiple >= 0 ? "+" : "") + Util.formatDouble(rMultiple, 2);
                 }
             }
-            lines.add(statusMessage);
-            infoLines = lines.toArray(new String[0]);
 
-            // Widen the panel to fit its longest line (never narrower than the default), so longer
-            // live-trade lines such as "TP 27484.00 x10 (58.25p)" are not clipped.
-            Font measureBase = cachedSettings.fontInfo != null ? cachedSettings.fontInfo.getFont() : new Font("SansSerif", Font.PLAIN, 12);
-            FontMetrics measureFm = metricsFor(measureBase.deriveFont(PANEL_FONT_SIZE));
-            int widest = 0;
-            for (String l : infoLines) widest = Math.max(widest, measureFm.stringWidth(l));
-            panelWidth = Math.max(PANEL_WIDTH, widest + PANEL_PADDING * 2 + 2);
+            // Fixed row slots: symbol | body | messages. R shares the live "Slip" row (body row 2).
+            if (lt != null && !rLine.isEmpty() && body.size() > 1) body.set(1, body.get(1) + "  " + rLine);
 
-            int textBlockHeight = infoLines.length * PANEL_LINE_HEIGHT;
+            // Messages: warnings first, then status. Error-type statuses count as warnings so they can't be pushed out.
+            String status = statusMessage == null ? "" : statusMessage;
+            boolean criticalStatus = statusIsError || status.contains("FAILED") || status.contains("UNPROTECTED")
+                    || status.contains("ERROR") || status.contains("REJECTED");
+            java.util.List<String> msgs = new ArrayList<>(alerts);
+            if (criticalStatus) msgs.add(0, status); else msgs.add(status);
+
+            String[] rows = new String[PANEL_ROWS];
+            java.util.Arrays.fill(rows, "");
+            int r = 0;
+            rows[r++] = symbolLine;
+            if (body.size() > PANEL_BODY_ROWS) {
+                int extra = body.size() - (PANEL_BODY_ROWS - 1);
+                body = new ArrayList<>(body.subList(0, PANEL_BODY_ROWS - 1));
+                body.add("+" + extra + " more");
+            }
+            for (int i = 0; i < PANEL_BODY_ROWS; i++) rows[r++] = i < body.size() ? body.get(i) : "";
+            if (msgs.size() > PANEL_MSG_ROWS + 1) {
+                rows[r++] = msgs.get(0);
+                rows[r++] = "+" + (msgs.size() - 1) + " more";
+            } else {
+                for (int i = 0; i < PANEL_MSG_ROWS; i++) rows[r++] = i < msgs.size() ? msgs.get(i) : "";
+            }
+            for (int i = 0; i < rows.length; i++) rows[i] = fitText(measureFm, rows[i], textMaxPx);
+            infoLines = rows;
+
+            panelWidth = PANEL_WIDTH;
+            int textBlockHeight = PANEL_ROWS * PANEL_LINE_HEIGHT;
             panelHeight = PANEL_PADDING * 2 + textBlockHeight + PANEL_BUTTON_HEIGHT * 2 + PANEL_BUTTON_GAP * 2;
 
             // Position the panel in the configured corner. Not true drag-and-drop (see settings
@@ -2441,7 +2469,7 @@ public class RiskCalculator extends Study {
 
         /** Info-box lines for an open trade - everything here comes from the live snapshot (real position,
          *  real fill, orders actually resting), never from the planning fields. */
-        private void addLiveTradeLines(java.util.List<String> lines, LiveTrade lt, Instrument instr) {
+        private void addLiveTradeLines(java.util.List<String> lines, java.util.List<String> alerts, LiveTrade lt, Instrument instr) {
             lines.add((lt.isLong() ? "LONG " : "SHORT ") + lt.posQty() + " @ " + fmtPx(instr, lt.avgEntry()));
             double t = lt.slipTicks();
             String ticks = Math.abs(t - Math.rint(t)) < 0.05 ? String.valueOf((long) Math.rint(t))
@@ -2450,7 +2478,7 @@ public class RiskCalculator extends Study {
             lines.add("Slip " + (t > 0.05 ? "+" : "") + ticks + "t (" + dollars + ")");
             lines.add("Real $" + Util.formatDouble(lt.realRisk(), 0) + "  Max $" + Util.formatDouble(lt.riskBudget(), 0));
             if (lt.overMaxBy() > 0) {
-                lines.add("\u26A0 OVER MAX by $" + Util.formatDouble(lt.overMaxBy(), 0));
+                alerts.add("\u26A0 OVER MAX by $" + Util.formatDouble(lt.overMaxBy(), 0));
             }
             if (lt.stopPrice() != null) {
                 lines.add("SL " + fmtPx(instr, lt.stopPrice()) + " x" + lt.stopQty()
@@ -2465,8 +2493,18 @@ public class RiskCalculator extends Study {
                         + " (" + fmtPts(instr, tps.get(i).points()) + "p)");
             }
             if (tps.isEmpty()) lines.add("TP: none resting");
-            lines.addAll(lt.warnings());
+            alerts.addAll(lt.warnings());
         }
+
+        /** Cuts text with an ellipsis so it fits maxPx. Keeps the info box a fixed size. */
+        private String fitText(FontMetrics fm, String s, int maxPx) {
+            if (s == null) return "";
+            if (fm.stringWidth(s) <= maxPx) return s;
+            int n = s.length();
+            while (n > 0 && fm.stringWidth(s.substring(0, n) + "\u2026") > maxPx) n--;
+            return s.substring(0, n) + "\u2026";
+        }
+
 
         /** A distance in points, with as many decimals as the instrument's tick size needs. */
         private String fmtPts(Instrument instr, double points) {

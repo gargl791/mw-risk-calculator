@@ -90,7 +90,7 @@ Once an order is submitted, the stop is locked at the price you drew (shown as `
 
 ## The info box
 
-The execution panel has two modes.
+The execution panel has two modes. In both it is a **fixed size** (see [Fixed size and messages](#fixed-size-and-messages)): it never widens or grows, whatever it is showing.
 
 ### Planning (no trade open)
 
@@ -111,11 +111,11 @@ As soon as the entry fills, the box is rebuilt every tick from the **account pos
 ```
 MES
 LONG 6 @ 6012.50
-Slip +2t ($15)
+Slip +2t ($15)  R: +0.42
 Real $330  Max $350
 SL 6001.50 x6 (11.00p)
 TP 6029.00 x6 (16.50p)
-R: +0.42
+
 Filled 6 @ 6012.50 | SL … | TP …
 ```
 
@@ -127,7 +127,7 @@ Filled 6 @ 6012.50 | SL … | TP …
 | `⚠ OVER MAX by $X` | Real risk exceeds that ceiling, typically after a large slip |
 | `SL price xN (Np)` | The stop order actually working, its quantity and its distance from entry in points |
 | `TP price xN (Np)` | Each resting take-profit order (numbered if there are several), its quantity and its distance from entry in points |
-| `R: ±x` | Open profit/loss in multiples of the original risk |
+| `R: ±x` | Open profit/loss in multiples of the original risk. Shown at the end of the `Slip` line |
 
 Warnings appear when the protective orders no longer match the position, and only after the mismatch has persisted for about a second and a half, so the brief cancel/resubmit gap after a partial fill does not flash:
 
@@ -135,11 +135,22 @@ Warnings appear when the protective orders no longer match the position, and onl
 - `⚠ STOP 5 vs POS 6`: the resting stop covers a different number of contracts than the position.
 - `⚠ TP 5 vs POS 6`: same, for the take-profit.
 
-Point distances are shown with as many decimals as the instrument's tick size needs: contracts with a 0.25 tick (ES, NQ and their micros) show two, for example `20.25p`; a 0.1 tick (GC) shows one; a whole-point tick shows none. This is derived from the instrument automatically. The panel also widens by itself when a line is too long for the default width.
+Point distances are shown with as many decimals as the instrument's tick size needs: contracts with a 0.25 tick (ES, NQ and their micros) show two, for example `20.25p`; a 0.1 tick (GC) shows one; a whole-point tick shows none. This is derived from the instrument automatically.
 
 The **Position Size** label next to the lock icon also switches to the real position (`Position: 6 MES`) while a trade is open, and shows a warning symbol if the risk is over the ceiling or a mismatch is flagged. The BUY/SELL buttons grey out while a trade is open.
 
 For roughly the first three seconds after a fill the account position is still updating, so the box uses the entry order's own fill details and skips the mismatch checks; it then switches to the account figures.
+
+### Fixed size and messages
+
+The box is always the same size: a fixed width (180 px) and 8 rows (symbol, 5 data rows, 2 message rows). Planning and live views use the same layout, so nothing moves or resizes when a warning or status message appears. Text too long for the width is cut with `…`; the full text of errors is still written to the strategy log.
+
+The two bottom rows are the **message area**, shared by warnings and the status line:
+
+- Warnings (`⚠ ROUTING CONFLICT`, `⚠ RISK > MAX … - BLOCKED`, `⚠ OVER MAX`, `⚠ NO STOP ORDER`, stop/target size mismatches) are shown first, then the status line (`Flat`, `Submitted BUY 6 @ market`, `Filled …`).
+- Error-type statuses (for example a rejected order, `FAILED TO FLATTEN`, `UNPROTECTED POSITION`, or "Position already open on this account…") count as warnings, so they are never pushed out.
+- If a warning and a normal status do not both fit, the status line is dropped. With more than three messages, the first is shown followed by `+N more`.
+- The status line stays until the next event, so a message such as a refused entry remains visible until something else happens.
 
 The live view is **display only**. It never submits, cancels or modifies an order. Because it reads the orders that are actually working, a change you make to your stop or target in MotiveWave's own order tools shows up in the box.
 
@@ -253,7 +264,7 @@ Run through this on a **simulated/paper account** first:
 1. Activate with no stop set: the buttons should refuse and say why.
 2. Set Fixed Risk above Max Allowed Risk: entry should be blocked with the reason in the status line.
 3. Place a stop, confirm the quantity looks right for your tick value, and take a small trade. Check the fill, the stop and the target all appear at the prices shown.
-4. During the trade confirm the info box shows `LONG/SHORT n @ price`, `Slip`, `Real $`, and the real `SL` / `TP` lines, and that these match the working orders in MotiveWave's order list.
+4. During the trade confirm the info box keeps the same size (including when you press BUY/SELL with a position already open) and shows `LONG/SHORT n @ price`, `Slip`, `Real $`, and the real `SL` / `TP` lines, and that these match the working orders in MotiveWave's order list.
 5. Edit the stop quantity or cancel the stop in MotiveWave: a `STOP n vs POS m` or `NO STOP ORDER` warning should appear after about a second and a half.
 6. Let a trade hit its target and its stop, and check that the sibling order is cancelled and the panel returns to planning mode.
 7. If you use Cross Trade, confirm the `A → B` indicator, sizing and fill instrument all agree.
